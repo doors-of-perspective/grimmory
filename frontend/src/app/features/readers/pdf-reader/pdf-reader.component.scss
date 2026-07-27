@@ -874,14 +874,6 @@ $transition-fast: 150ms ease;
     border-radius: 8px;
   }
 
-  .desktop-actions {
-    display: none;
-  }
-
-  .mobile-actions {
-    display: flex;
-  }
-
   .pdf-footer {
     height: auto;
     padding: 8px 12px;
@@ -968,6 +960,19 @@ $transition-fast: 150ms ease;
         height: 24px;
       }
     }
+  }
+}
+
+// Collapse the annotation toolbar into the overflow ("...") menu only on
+// genuinely narrow (phone-width) screens - tablets in portrait, like a
+// Surface Go, are wider than this and should keep the full toolbar visible.
+@media (width <= 640px) {
+  .desktop-actions {
+    display: none;
+  }
+
+  .mobile-actions {
+    display: flex;
   }
 }
 

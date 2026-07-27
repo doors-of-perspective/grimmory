@@ -276,6 +276,15 @@ export class PdfReaderComponent implements OnInit, OnDestroy {
           this.ngZone.run(() => this.closeReader());
         }
 
+        // Delete the selected annotation, mirroring the trash icon in its toolbar.
+        if ((e.key === 'Delete' || e.key === 'Backspace') && !isEditing) {
+          if (this.embedPdfBook.hasSelectedAnnotation()) {
+            e.preventDefault();
+            e.stopPropagation();
+            this.ngZone.run(() => this.embedPdfBook.deleteSelectedAnnotations());
+          }
+        }
+
         // Search: Ctrl+F, Cmd+F, or "/"
         if (((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) || (e.key === '/' && !isEditing)) {
           if (isEditing) return;
@@ -1359,8 +1368,11 @@ export class PdfReaderComponent implements OnInit, OnDestroy {
     const elapsed = Date.now() - this.touchStartTime;
 
     // Swipe detection: enough horizontal movement, more horizontal than vertical.
-    // Skip if pan mode is active OR if on a phone to prevent accidental page turns during selection/navigation.
-    const skipSwipe = this.isPhone() || this.isPanActive();
+    // Skip if pan mode is active, on a phone, mid-drawing, or dragging/resizing
+    // a selected annotation - none of those should be read as a page-turn swipe.
+    const skipPageTurn = this.isPhone() || this.isPanActive()
+      || !!this.activeAnnotationTool() || this.embedPdfBook.hasSelectedAnnotation();
+    const skipSwipe = skipPageTurn;
 
     if (!skipSwipe && this.touchMoveCount >= 3 && Math.abs(deltaX) > this.SWIPE_THRESHOLD && Math.abs(deltaX) > Math.abs(deltaY) * 1.5) {
       this.ngZone.run(() => {
@@ -1374,7 +1386,7 @@ export class PdfReaderComponent implements OnInit, OnDestroy {
     }
 
     // Tap detection: short duration, minimal movement
-    if (elapsed < this.TAP_MAX_DURATION && this.touchMoveCount < 3) {
+    if (!skipPageTurn && elapsed < this.TAP_MAX_DURATION && this.touchMoveCount < 3) {
       const screenWidth = window.innerWidth;
       const tapX = this.touchStartX;
 

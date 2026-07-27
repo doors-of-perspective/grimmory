@@ -85,6 +85,11 @@ export class EmbedPdfBookService {
   private annotationEventUnsub?: () => void;
   private layoutReadyUnsub?: () => void;
   private documentOpenedUnsub?: () => void;
+
+  private stylusPanController: AbortController | null = null;
+  private touchDrivenPan = false;
+  private userSelectedTool: string | null = null;
+  private penEverUsed = false;
   private resizeObserver?: ResizeObserver;
 
 
@@ -144,26 +149,28 @@ export class EmbedPdfBookService {
       annotations: {
         autoCommit: true,
         autoOpenLinks: false,
+        selectAfterCreate: false,
+        editAfterCreate: false,
         tools: [
           {
-			id: 'highlight',
-			defaults: {
-				opacity: 0.4,
-			},
-		  },
-		  {
-			id: 'inkHighlighter',
-			defaults: {
-				opacity: 0.4,
-			},
-		},
-	  {
-			id: 'ink',
-			defaults: {
-				strokeWidth: 2,
-			},
-		  },
-		],
+            id: 'highlight',
+            defaults: {
+              opacity: 0.4,
+            },
+          },
+          {
+            id: 'inkHighlighter',
+            defaults: {
+              opacity: 0.4,
+            },
+          },
+          {
+            id: 'ink',
+            defaults: {
+              strokeWidth: 2,
+            },
+          },
+        ],
       },
       zoom: {
         defaultZoomLevel: 'fit-page' as ZoomMode,
@@ -211,6 +218,8 @@ export class EmbedPdfBookService {
     const panPlugin = this.registry.getPlugin('pan');
     this.pan = panPlugin?.provides?.() as PanCapability ?? null;
 
+    this.setupStylusPanRouting(target);
+
     const i18nPlugin = this.registry.getPlugin('i18n');
     this.i18n = i18nPlugin?.provides?.() as I18nCapability ?? null;
     this.applyLocale(requestedLocale);
@@ -256,6 +265,15 @@ export class EmbedPdfBookService {
       this.annotationEventUnsub = this.annotation.onAnnotationEvent((ev: AnnotationEvent) => {
         console.info('[EmbedPDF] Annotation event:', ev.type);
         this.annotationEvent$.next(ev);
+
+        // Safety net: even with selectAfterCreate/editAfterCreate off at the
+        // plugin level, an individual tool can still request edit-after-create
+        // per event. Force a deselect so a freshly drawn stroke never leaves
+        // behind a selection box that steals the next pen stroke, or pops the
+        // edit toolbar open unasked.
+        if (ev.type === 'create') {
+          setTimeout(() => this.annotation?.deselectAnnotation(), 0);
+        }
       });
     } else {
       console.warn('[EmbedPDF] Annotation plugin NOT found — events will not fire');
@@ -399,12 +417,142 @@ export class EmbedPdfBookService {
   }
 
   setActiveTool(toolId: string | null): void {
+    // Remember the user's actual intent so it can be restored after a
+    // touch gesture temporarily clears the tool for panning (see
+    // setupStylusPanRouting below). Any manual call to this method -
+    // including toolbar deactivation, which passes null - overwrites it,
+    // so deactivating the tool always "sticks" until re-selected.
+    this.userSelectedTool = toolId;
     this.annotation?.setActiveTool(toolId);
+  }
+
+  /**
+   * Stylus-only drawing: while a drawing tool is selected, touch always
+   * pans and pen always draws, and this keeps working across as many
+   * pen/touch switches as you like - not just once. The underlying
+   * embedpdf pan plugin clears the active tool as a side effect of
+   * enabling pan, so the user's real selection is tracked separately
+   * (userSelectedTool) and re-applied every time a pen pointer lands.
+   * The only way out of this mode is deactivating the tool manually via
+   * setActiveTool/the toolbar, exactly like the person asked for.
+   *
+   * Palm rejection: while a pen is actively down (mid-stroke), touch
+   * pointerdowns are ignored outright. Without this, the hand resting on
+   * the screen while writing registers as a real touch and can trigger an
+   * unwanted pan/scroll mid-stroke.
+   */
+  private setupStylusPanRouting(target: HTMLElement): void {
+    this.stylusPanController?.abort();
+    this.stylusPanController = new AbortController();
+    const {signal} = this.stylusPanController;
+    let activePenPointerId: number | null = null;
+
+    target.addEventListener('pointerdown', (event: PointerEvent) => {
+      if (!this.annotation || !this.pan) return;
+
+      // If this pointerdown landed on a real UI control - e.g. the
+      // delete/comment/link/color buttons in an annotation's popup
+      // toolbar - leave it alone entirely. Without this, tapping those
+      // buttons with the pen would trigger our "pen always draws" logic
+      // below, close the popup via deselect, and leave a stray dot where
+      // the button was instead of actually clicking it. composedPath() is
+      // used rather than event.target so this still works correctly if
+      // the popup is rendered inside a shadow DOM boundary.
+      const interactiveTags = new Set(['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA']);
+      const hitsInteractiveControl = event.composedPath().some(el =>
+        el instanceof HTMLElement &&
+        (interactiveTags.has(el.tagName) || el.getAttribute('role') === 'button')
+      );
+      if (hitsInteractiveControl) return;
+
+      if (event.pointerType === 'pen') {
+        activePenPointerId = event.pointerId;
+        this.penEverUsed = true;
+
+        // Eraser end of the pen (Surface Pen etc. report this via the
+        // buttons bitmask - 0x20 is the standard "eraser" flag per the
+        // Pointer Events spec). Rather than reimplementing PDF-space hit
+        // testing ourselves (which would need to account for zoom, scroll
+        // offset and page rotation, and can't be verified without a live
+        // device), we piggyback on the library's own accurate click-to-
+        // select behaviour: clear the active tool so this pointerdown is
+        // treated as a plain click, let it fall through and select
+        // whatever is under the eraser tip, then delete that selection.
+        // This handles a tap of the eraser on a stroke; a smooth
+        // continuous drag-erase across a stroke is a bigger feature (real
+        // point-by-point hit testing) that isn't included here.
+        const isEraser = (event.buttons & 0x20) !== 0;
+        if (isEraser) {
+          const toolToRestore = this.userSelectedTool;
+          if (this.annotation.getActiveTool()) {
+            this.annotation.setActiveTool(null); // internal only - falls through to native click-to-select
+          }
+          setTimeout(() => {
+            if (this.annotation?.getSelectedAnnotationIds().length) {
+              this.deleteSelectedAnnotations();
+            }
+            if (toolToRestore) {
+              this.annotation?.setActiveTool(toolToRestore);
+            }
+          }, 0);
+          return;
+        }
+
+        // Pen always draws, never grabs an existing selection. If a drawing
+        // tool is chosen and something is currently selected (e.g. left
+        // over from tapping an earlier annotation), clear the selection
+        // synchronously, before this same pointerdown reaches the
+        // library's own hit-testing - otherwise a stroke that starts
+        // inside the old selection box gets read as "move this" instead
+        // of "draw a new stroke here".
+        if (this.userSelectedTool && this.annotation.getSelectedAnnotationIds().length > 0) {
+          this.annotation.deselectAnnotation();
+        }
+
+        if (this.touchDrivenPan) {
+          this.touchDrivenPan = false;
+          this.pan.disablePan();
+          if (this.userSelectedTool) {
+            this.annotation.setActiveTool(this.userSelectedTool); // internal only - already the user's tool
+          }
+        }
+        return;
+      }
+
+      if (event.pointerType === 'touch') {
+        if (activePenPointerId !== null) return; // pen mid-stroke - almost certainly palm contact, ignore
+        if (this.penEverUsed && this.userSelectedTool && !this.touchDrivenPan) {
+          this.touchDrivenPan = true;
+          this.annotation.setActiveTool(null); // internal only - doesn't touch userSelectedTool
+          this.pan.enablePan();
+        }
+      }
+    }, {capture: true, signal});
+
+    const clearActivePen = (event: PointerEvent) => {
+      if (event.pointerType === 'pen' && event.pointerId === activePenPointerId) {
+        activePenPointerId = null;
+      }
+    };
+    target.addEventListener('pointerup', clearActivePen, {capture: true, signal});
+    target.addEventListener('pointercancel', clearActivePen, {capture: true, signal});
   }
 
   getActiveTool(): string | null {
     const tool = this.annotation?.getActiveTool();
     return tool?.id ?? null;
+  }
+
+  hasSelectedAnnotation(): boolean {
+    return (this.annotation?.getSelectedAnnotationIds().length ?? 0) > 0;
+  }
+
+  deleteSelectedAnnotations(): void {
+    const selected = this.annotation?.getSelectedAnnotations() ?? [];
+    if (!selected.length) return;
+    this.annotation?.deleteAnnotations(
+      selected.map(ta => ({pageIndex: ta.object.pageIndex, id: ta.object.id}))
+    );
   }
 
   async importAnnotations(items: AnnotationTransferItem[]): Promise<void> {
@@ -450,6 +598,12 @@ export class EmbedPdfBookService {
     this.documentOpenedUnsub?.();
     this.resizeObserver?.disconnect();
     this.resizeObserver = undefined;
+
+    this.stylusPanController?.abort();
+    this.stylusPanController = null;
+    this.touchDrivenPan = false;
+    this.userSelectedTool = null;
+    this.penEverUsed = false;
 
 
     this.pageChange$.complete();
